@@ -16,9 +16,11 @@ import (
 )
 
 const usage = `usage:
-  pagequake run [-depth N] [-json] [-allow-remote] config.json
-  pagequake demo [-addr 127.0.0.1:8099]
+  pagequake run  [-depth N] [-format F] [-allow-remote] config.json   create, update and delete records between pages
+  pagequake scan [-max-pages N] [-format F] config.json               read-only: walk once, report repeats and loops
+  pagequake demo [-addr 127.0.0.1:8099]                               serve a sample API
 
+F is text, json or markdown
 exit status: 0 no violation, 1 violation found, 2 could not run
 `
 
@@ -41,50 +43,86 @@ func cli(args []string, stdout, stderr io.Writer) int {
 		if fs.Parse(args[1:]) != nil {
 			return 2
 		}
-		fmt.Fprintf(stdout, "demo API on http://%s (offset, keyset, tie, anchor)\n", *addr)
+		fmt.Fprintf(stdout, "demo API on http://%s (offset, keyset, tie, anchor, recent)\n", *addr)
 		srv := &http.Server{Addr: *addr, Handler: demoHandler(newDemoStore(5)), ReadHeaderTimeout: 5 * time.Second}
 		return fail(srv.ListenAndServe())
-	case "run":
-		depth := fs.Int("depth", 2, "maximum mutations per walk")
-		asJSON := fs.Bool("json", false, "print the report as JSON")
-		remote := fs.Bool("allow-remote", false, "allow creating and deleting records on a non-loopback host")
-		if fs.Parse(args[1:]) != nil {
-			return 2
+	case "run", "scan":
+	default:
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+
+	format := fs.String("format", "text", "text, json or markdown")
+	asJSON := fs.Bool("json", false, "same as -format json")
+	depth, maxPages, remote := new(int), new(int), new(bool)
+	if args[0] == "run" {
+		fs.IntVar(depth, "depth", 2, "maximum mutations per walk")
+		fs.BoolVar(remote, "allow-remote", false, "allow writing to a non-loopback host")
+	} else {
+		fs.IntVar(maxPages, "max-pages", 1000, "stop after this many pages")
+	}
+	if fs.Parse(args[1:]) != nil {
+		return 2
+	}
+	if *asJSON {
+		*format = "json"
+	}
+	print, ok := printers[*format]
+	if fs.NArg() != 1 || *depth < 0 || !ok {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	cfg, err := loadConfig(fs.Arg(0))
+	if err != nil {
+		return fail(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	var rep Report
+	if args[0] == "scan" {
+		var pages, items int
+		rep, pages, items, err = scan(ctx, newClient(cfg), *maxPages)
+		fmt.Fprintf(stderr, "read %d items in %d pages\n", items, pages)
+		if rep.Truncated {
+			fmt.Fprintln(stderr, "pagequake: stopped at -max-pages; the rest was not checked")
 		}
-		if fs.NArg() != 1 || *depth < 0 {
-			fmt.Fprint(stderr, usage)
-			return 2
-		}
-		cfg, err := loadConfig(fs.Arg(0))
-		if err != nil {
+	} else {
+		if err := cfg.checkWritable(); err != nil {
 			return fail(err)
 		}
 		if !cfg.isLoopback() && !*remote {
 			return fail(fmt.Errorf("%s is not loopback: this creates and deletes records; pass -allow-remote if you own it", cfg.BaseURL))
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		rep, err := run(ctx, newClient(cfg), *depth)
-		if *asJSON {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(rep)
-		} else {
-			printReport(stdout, rep)
-		}
-		if len(rep.Leaked) > 0 {
-			fmt.Fprintln(stderr, "pagequake: could not delete:", strings.Join(rep.Leaked, " "))
-		}
-		if err != nil {
-			return fail(err)
-		}
-		if len(rep.Findings) > 0 {
-			return 1
-		}
-		return 0
+		rep, err = run(ctx, newClient(cfg), *depth)
 	}
-	fmt.Fprint(stderr, usage)
-	return 2
+	print(stdout, rep)
+	if len(rep.Leaked) > 0 {
+		fmt.Fprintln(stderr, "pagequake: could not delete:", strings.Join(rep.Leaked, " "))
+	}
+	if err != nil {
+		return fail(err)
+	}
+	if len(rep.Findings) > 0 {
+		return 1
+	}
+	return 0
+}
+
+var printers = map[string]func(io.Writer, Report){"text": printReport, "json": printJSON, "markdown": printMarkdown}
+
+func printJSON(w io.Writer, rep Report) {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(rep)
+}
+
+// printMarkdown suits $GITHUB_STEP_SUMMARY and pull request comments.
+func printMarkdown(w io.Writer, rep Report) {
+	fmt.Fprintln(w, "## pagequake")
+	fmt.Fprintf(w, "\n%d walks, %d kinds of violation\n", rep.Trials, len(rep.Findings))
+	for _, f := range rep.Findings {
+		fmt.Fprintf(w, "\n### %s\n\n~~~text\n%s\n~~~\n", f.Kind, strings.Join(f.Timeline, "\n"))
+	}
 }
 
 func printReport(w io.Writer, rep Report) {

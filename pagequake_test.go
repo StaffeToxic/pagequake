@@ -20,6 +20,9 @@ func demoConfig(t *testing.T, base, mode string) *Config {
 		List:   ListConfig{Path: "/" + mode + "/items", Items: "items", Style: "cursor", NextCursor: "next_cursor"},
 		Create: CreateConfig{Path: "/items", Body: json.RawMessage(`{}`)},
 		Delete: DeleteConfig{Path: "/items/{id}"}}
+	if mode == "recent" {
+		c.Update.Path = "/items/{id}"
+	}
 	if mode == "offset" {
 		c.List.Style = "offset"
 	}
@@ -35,6 +38,7 @@ func TestDemoModes(t *testing.T) {
 		"keyset": {},
 		"tie":    {"LOST": 0},
 		"anchor": {"DUPLICATE": 1},
+		"recent": {"LOST": 1},
 	}
 	for mode, kinds := range want {
 		t.Run(mode, func(t *testing.T) {
@@ -54,6 +58,8 @@ func TestDemoModes(t *testing.T) {
 			if fmt.Sprint(got) != fmt.Sprint(kinds) {
 				t.Errorf("findings = %v, want %v", got, kinds)
 			}
+			store.mu.Lock()
+			defer store.mu.Unlock()
 			if !slices.Equal(store.rows, before) || len(rep.Leaked) > 0 {
 				t.Errorf("store changed: %v, want %v (leaked %v)", store.rows, before, rep.Leaked)
 			}
@@ -149,5 +155,62 @@ func TestRemoteHostRefused(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := cli([]string{"run", path}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "not loopback") {
 		t.Errorf("code %d, stderr %q", code, errb.String())
+	}
+}
+
+func writeConfig(t *testing.T, c *Config) string {
+	t.Helper()
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestScanIsReadOnly(t *testing.T) {
+	const repeat = `{"items":[{"id":1},{"id":1}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("scan sent %s", r.Method)
+		}
+		fmt.Fprint(w, repeat)
+	}))
+	defer srv.Close()
+	c := &Config{BaseURL: srv.URL, List: ListConfig{Path: "/x", Items: "items", Style: "cursor", NextCursor: "next"}}
+	var out, errb bytes.Buffer
+	code := cli([]string{"scan", "-format", "markdown", writeConfig(t, c)}, &out, &errb)
+	if code != 1 || !strings.Contains(out.String(), "### DUPLICATE") {
+		t.Errorf("code %d, stdout %q, stderr %q", code, out.String(), errb.String())
+	}
+}
+
+func TestScanStopsAtPageLimit(t *testing.T) {
+	srv := httptest.NewServer(demoHandler(newDemoStore(50)))
+	defer srv.Close()
+	rep, pages, items, err := scan(context.Background(), newClient(demoConfig(t, srv.URL, "keyset")), 4)
+	if err != nil || !rep.Truncated || pages != 4 || items != 12 || len(rep.Findings) != 0 {
+		t.Errorf("rep %+v, pages %d, items %d, err %v", rep, pages, items, err)
+	}
+}
+
+func TestThrottlingIsRetried(t *testing.T) {
+	inner := demoHandler(newDemoStore(5))
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n++; n%2 == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	rep, err := run(context.Background(), newClient(demoConfig(t, srv.URL, "keyset")), 1)
+	if err != nil || len(rep.Findings) != 0 || len(rep.Leaked) != 0 {
+		t.Errorf("rep %+v, err %v", rep, err)
 	}
 }

@@ -17,9 +17,11 @@ const (
 	opDeleteHead Op = "delete-first-seen"
 	opDeleteLast Op = "delete-last-seen"
 	opDeleteNext Op = "delete-next-unseen"
+	opUpdateHead Op = "update-first-seen"
+	opUpdateNext Op = "update-next-unseen"
 )
 
-var allOps = []Op{opCreate, opDeleteHead, opDeleteLast, opDeleteNext}
+var writeOps = []Op{opCreate, opDeleteHead, opDeleteLast, opDeleteNext}
 
 // Step applies Op after page After (1-based) is received.
 type Step struct {
@@ -42,6 +44,8 @@ type Report struct {
 	Skipped  int       `json:"skipped"`
 	Findings []Finding `json:"findings"`
 	Leaked   []string  `json:"leaked,omitempty"`
+	// Truncated tells that a scan stopped at its page limit.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 type runner struct {
@@ -69,9 +73,13 @@ func run(ctx context.Context, c *Client, depth int) (Report, error) {
 	if base.last <= base.first {
 		return r.report, errors.New("all seeds fit in one page: raise seeds, or check that the API honours the page size")
 	}
+	ops := writeOps
+	if c.cfg.Update.Path != "" {
+		ops = append(slices.Clone(ops), opUpdateHead, opUpdateNext)
+	}
 	var steps []Step
 	for p := base.first; p < base.last; p++ {
-		for _, op := range allOps {
+		for _, op := range ops {
 			steps = append(steps, Step{p, op})
 		}
 	}
@@ -112,6 +120,7 @@ func (r *runner) record(fs []Finding) {
 func (r *runner) trial(ctx context.Context, schedule []Step) (out trial, err error) {
 	r.report.Trials++
 	alive := map[string]bool{} // every record created here; false once deleted
+	updated := map[string]bool{}
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
@@ -152,7 +161,7 @@ func (r *runner) trial(ctx context.Context, schedule []Step) (out trial, err err
 			return out, werr
 		}
 		out.applied = true
-		out.findings = judge(pages, seeds, alive, werr, nil, nil)
+		out.findings = judge(pages, seeds, alive, updated, werr, nil, nil)
 		return out, nil
 	}
 	if werr != nil {
@@ -163,7 +172,7 @@ func (r *runner) trial(ctx context.Context, schedule []Step) (out trial, err err
 	pending := schedule
 	hook := func(pages [][]string) (changed bool, err error) {
 		for len(pending) > 0 && pending[0].After == len(pages) {
-			line, ok, err := r.apply(ctx, pending[0].Op, pages, order, alive)
+			line, ok, err := r.apply(ctx, pending[0].Op, pages, order, alive, updated)
 			if err != nil {
 				return changed, &mutationError{err}
 			}
@@ -186,7 +195,7 @@ func (r *runner) trial(ctx context.Context, schedule []Step) (out trial, err err
 		return out, werr
 	}
 	out.applied = true
-	out.findings = judge(pages, seeds, alive, werr, schedule, log)
+	out.findings = judge(pages, seeds, alive, updated, werr, schedule, log)
 	return out, nil
 }
 
@@ -196,7 +205,7 @@ type mutationError struct{ error }
 
 func (e *mutationError) Unwrap() error { return e.error }
 
-func (r *runner) apply(ctx context.Context, op Op, pages [][]string, order []string, alive map[string]bool) (string, bool, error) {
+func (r *runner) apply(ctx context.Context, op Op, pages [][]string, order []string, alive, updated map[string]bool) (string, bool, error) {
 	if op == opCreate {
 		id, err := r.c.create(ctx)
 		if err != nil {
@@ -208,7 +217,7 @@ func (r *runner) apply(ctx context.Context, op Op, pages [][]string, order []str
 	seen := slices.Concat(pages...)
 	target := ""
 	switch op {
-	case opDeleteHead:
+	case opDeleteHead, opUpdateHead:
 		for _, id := range seen {
 			if alive[id] {
 				target = id
@@ -219,7 +228,7 @@ func (r *runner) apply(ctx context.Context, op Op, pages [][]string, order []str
 		if p := pages[len(pages)-1]; len(p) > 0 && alive[p[len(p)-1]] {
 			target = p[len(p)-1]
 		}
-	case opDeleteNext:
+	case opDeleteNext, opUpdateNext:
 		for _, id := range order {
 			if alive[id] && !slices.Contains(seen, id) {
 				target = id
@@ -230,6 +239,10 @@ func (r *runner) apply(ctx context.Context, op Op, pages [][]string, order []str
 	if target == "" {
 		return "", false, nil
 	}
+	if op == opUpdateHead || op == opUpdateNext {
+		updated[target] = true
+		return fmt.Sprintf("update %s (%s)", target, op), true, r.c.update(ctx, target)
+	}
 	if err := r.c.remove(ctx, target); err != nil {
 		return "", false, err
 	}
@@ -237,7 +250,7 @@ func (r *runner) apply(ctx context.Context, op Op, pages [][]string, order []str
 	return fmt.Sprintf("delete %s (%s)", target, op), true, nil
 }
 
-func judge(pages [][]string, seeds []string, alive map[string]bool, werr error, schedule []Step, log []string) []Finding {
+func judge(pages [][]string, seeds []string, alive, updated map[string]bool, werr error, schedule []Step, log []string) []Finding {
 	count := map[string]int{}
 	for _, id := range slices.Concat(pages...) {
 		count[id]++
@@ -249,7 +262,7 @@ func judge(pages [][]string, seeds []string, alive map[string]bool, werr error, 
 		}
 	}
 	for id := range alive {
-		if count[id] > 1 {
+		if count[id] > 1 && !updated[id] {
 			dup = append(dup, id)
 		}
 	}
@@ -273,6 +286,34 @@ func judge(pages [][]string, seeds []string, alive map[string]bool, werr error, 
 		add("DUPLICATE", dup, "")
 	}
 	return out
+}
+
+// scan walks once without writing anything and reports what a single walk can prove.
+func scan(ctx context.Context, c *Client, maxPages int) (rep Report, pages, items int, err error) {
+	rep.Trials = 1
+	errLimit := errors.New("page limit")
+	read, werr := c.walk(ctx, func(pages [][]string) (bool, error) {
+		if len(pages) >= maxPages {
+			return false, errLimit
+		}
+		return false, nil
+	})
+	rep.Truncated = errors.Is(werr, errLimit)
+	if rep.Truncated {
+		werr = nil
+	}
+	if werr != nil && !errors.Is(werr, errLoop) {
+		return rep, len(read), 0, werr
+	}
+	all := map[string]bool{}
+	for _, p := range read {
+		items += len(p)
+		for _, id := range p {
+			all[id] = true
+		}
+	}
+	rep.Findings = judge(read, nil, all, nil, werr, nil, nil)
+	return rep, len(read), items, nil
 }
 
 func timeline(pages [][]string, log []string) []string {

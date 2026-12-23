@@ -1,0 +1,7 @@
+{
+  "base_url": "http://127.0.0.1:8099",
+  "list": {"path": "/recent/items", "items": "items", "style": "cursor", "next_cursor": "next_cursor", "limit": 3},
+  "create": {"path": "/items", "body": {"name": "pagequake {{n}}"}},
+  "update": {"path": "/items/{id}", "body": {"name": "changed {{n}}"}},
+  "delete": {"path": "/items/{id}"}
+}
