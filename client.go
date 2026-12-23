@@ -26,6 +26,7 @@ var (
 type StatusError struct {
 	Method, URL string
 	Code        int
+	RetryAfter  time.Duration
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("%s %s: HTTP %d", e.Method, e.URL, e.Code) }
@@ -49,7 +50,31 @@ func newClient(cfg *Config) *Client {
 	}}
 }
 
+// do retries when the API answers 429: being throttled says nothing about pagination.
 func (c *Client) do(ctx context.Context, method, target string, body []byte) (any, http.Header, error) {
+	for attempt := 0; ; attempt++ {
+		v, h, err := c.doOnce(ctx, method, target, body)
+		var se *StatusError
+		if !errors.As(err, &se) || se.Code != http.StatusTooManyRequests || attempt == 3 {
+			return v, h, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(se.RetryAfter):
+		}
+	}
+}
+
+func retryAfter(h http.Header) time.Duration {
+	s, err := strconv.Atoi(h.Get("Retry-After"))
+	if err != nil || s < 0 {
+		s = 1
+	}
+	return time.Duration(min(s, 30)) * time.Second
+}
+
+func (c *Client) doOnce(ctx context.Context, method, target string, body []byte) (any, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, err
@@ -70,7 +95,7 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte) (an
 		return nil, nil, err
 	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return nil, nil, &StatusError{method, target, res.StatusCode}
+		return nil, nil, &StatusError{method, target, res.StatusCode, retryAfter(res.Header)}
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, res.Header, nil
@@ -110,9 +135,21 @@ func scalar(v any) (string, bool) {
 	return "", false
 }
 
-func (c *Client) create(ctx context.Context) (string, error) {
+func (c *Client) fill(body []byte) []byte {
 	c.n++
-	body := bytes.ReplaceAll(c.cfg.Create.Body, []byte("{{n}}"), []byte(strconv.FormatInt(c.n, 10)))
+	return bytes.ReplaceAll(body, []byte("{{n}}"), []byte(strconv.FormatInt(c.n, 10)))
+}
+
+func (c *Client) update(ctx context.Context, id string) error {
+	target := c.cfg.BaseURL + strings.ReplaceAll(c.cfg.Update.Path, "{id}", url.PathEscape(id))
+	if _, _, err := c.do(ctx, c.cfg.Update.Method, target, c.fill(c.cfg.Update.Body)); err != nil {
+		return fmt.Errorf("update: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) create(ctx context.Context) (string, error) {
+	body := c.fill(c.cfg.Create.Body)
 	v, _, err := c.do(ctx, c.cfg.Create.Method, c.cfg.BaseURL+c.cfg.Create.Path, body)
 	if err != nil {
 		return "", fmt.Errorf("create: %w", err)

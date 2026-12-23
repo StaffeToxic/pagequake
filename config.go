@@ -17,6 +17,7 @@ type Config struct {
 	List    ListConfig        `json:"list"`
 	Create  CreateConfig      `json:"create"`
 	Delete  DeleteConfig      `json:"delete"`
+	Update  UpdateConfig      `json:"update"`
 	Seeds   int               `json:"seeds"`
 }
 
@@ -45,6 +46,13 @@ type CreateConfig struct {
 type DeleteConfig struct {
 	Method string `json:"method"`
 	Path   string `json:"path"`
+}
+
+// UpdateConfig describes how to change one record. It is optional.
+type UpdateConfig struct {
+	Method string          `json:"method"`
+	Path   string          `json:"path"`
+	Body   json.RawMessage `json:"body"`
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -79,6 +87,7 @@ func (c *Config) normalize() error {
 	setDefault(&c.Create.ID, "id")
 	setDefault(&c.Create.Path, c.List.Path)
 	setDefault(&c.Delete.Method, "DELETE")
+	setDefault(&c.Update.Method, "PATCH")
 	switch c.List.Style {
 	case "page", "offset", "cursor":
 		setDefault(&c.List.Param, c.List.Style)
@@ -95,11 +104,22 @@ func (c *Config) normalize() error {
 	if c.Seeds == 0 {
 		c.Seeds = 3*c.List.Limit + 1
 	}
-	if c.List.Limit < 1 || c.Seeds <= c.List.Limit {
+	if c.List.Limit < 1 {
+		return errors.New("list.limit must be positive")
+	}
+	return nil
+}
+
+// checkWritable validates what only the run command needs.
+func (c *Config) checkWritable() error {
+	if c.Seeds <= c.List.Limit {
 		return errors.New("seeds must be greater than list.limit, otherwise there is only one page")
 	}
 	if !strings.Contains(c.Delete.Path, "{id}") {
 		return errors.New("delete.path must contain {id}")
+	}
+	if c.Update.Path != "" && !strings.Contains(c.Update.Path, "{id}") {
+		return errors.New("update.path must contain {id}")
 	}
 	return nil
 }

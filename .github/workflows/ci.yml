@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # no dependencies, so there is no go.sum to key on
+      - name: Format
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - name: Test
+        run: go test -count=1 ${{ runner.os == 'Linux' && '-race' || '' }} ./...
+      - name: Run against the demo API
+        run: |
+          go build -o pq.exe .
+          ./pq.exe demo & demo=$!
+          trap 'kill $demo' EXIT
+          for _ in $(seq 20); do curl -sf 'http://127.0.0.1:8099/keyset/items' >/dev/null && break; sleep 0.5; done
+          for mode in offset keyset tie anchor recent; do
+            want=1; [ "$mode" = keyset ] && want=0
+            code=0; ./pq.exe run -format markdown "examples/$mode.json" > out.md || code=$?
+            printf '\n# %s\n' "$mode" >> "$GITHUB_STEP_SUMMARY"; cat out.md >> "$GITHUB_STEP_SUMMARY"
+            [ "$code" = "$want" ] || { echo "$mode: exit $code, want $want"; exit 1; }
+          done
