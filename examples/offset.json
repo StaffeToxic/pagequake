@@ -1,0 +1,6 @@
+{
+  "base_url": "http://127.0.0.1:8099",
+  "list": {"path": "/offset/items", "items": "items", "style": "offset", "limit": 3},
+  "create": {"path": "/items", "body": {"name": "pagequake {{n}}"}},
+  "delete": {"path": "/items/{id}"}
+}
