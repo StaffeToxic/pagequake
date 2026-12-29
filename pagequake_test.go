@@ -214,3 +214,16 @@ func TestThrottlingIsRetried(t *testing.T) {
 		t.Errorf("rep %+v, err %v", rep, err)
 	}
 }
+
+func TestVersionReportsTheReleaseTag(t *testing.T) {
+	t.Cleanup(func() { version = "" })
+	version = "v1.2.3"
+	var out, errOut strings.Builder
+	if code := cli([]string{"version"}, &out, &errOut); code != 0 || out.String() != "pagequake v1.2.3\n" {
+		t.Fatalf("exit %d, output %q", code, out.String())
+	}
+	version = ""
+	if versionText() == "" {
+		t.Fatal("a build without a tag must still report something")
+	}
+}

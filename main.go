@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -19,10 +20,24 @@ const usage = `usage:
   pagequake run  [-depth N] [-format F] [-allow-remote] config.json   create, update and delete records between pages
   pagequake scan [-max-pages N] [-format F] config.json               read-only: walk once, report repeats and loops
   pagequake demo [-addr 127.0.0.1:8099]                               serve a sample API
+  pagequake version                                                   print the version
 
 F is text, json or markdown
 exit status: 0 no violation, 1 violation found, 2 could not run
 `
+
+// version is set by the release build. A binary from "go install" reports its module version instead.
+var version string
+
+func versionText() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "(devel)"
+}
 
 func main() { os.Exit(cli(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -38,6 +53,9 @@ func cli(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch args[0] {
+	case "version", "-version", "--version":
+		fmt.Fprintln(stdout, "pagequake", versionText())
+		return 0
 	case "demo":
 		addr := fs.String("addr", "127.0.0.1:8099", "listen address")
 		if fs.Parse(args[1:]) != nil {
