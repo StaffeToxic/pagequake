@@ -14,8 +14,16 @@ Record 73 existed the whole time, yet a client reading every page never receives
 
 ## Try it in a minute
 
+Download a binary for Linux, macOS or Windows from the
+[latest release](https://github.com/StaffeToxic/pagequake/releases/latest), or build it with Go:
+
 ```sh
 go install github.com/StaffeToxic/pagequake@latest
+```
+
+Then try it on the sample API:
+
+```sh
 git clone https://github.com/StaffeToxic/pagequake && cd pagequake
 
 pagequake demo                        # sample API on 127.0.0.1:8099
@@ -67,6 +75,7 @@ Describe it in a JSON file:
 The exit status is 0 when nothing is wrong, 1 when a violation is found and 2 when the test could not run.
 
 ```yaml
+- run: go install github.com/StaffeToxic/pagequake@latest
 - run: pagequake run -format markdown pagequake.json >> "$GITHUB_STEP_SUMMARY"
 ```
 
